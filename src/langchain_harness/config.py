@@ -96,11 +96,14 @@ class HookConfig:
     together with the bearer token (when present) and the JSON
     application-context blob taken from the request body. The request only
     proceeds when the hook answers ``{"allowed": true}``; see
-    ``langchain_harness.api.authorizer`` for the wire contract.
+    ``langchain_harness.api.authorizer`` for the wire contract. The field
+    name also names the body field extracted for request-context injection.
     """
 
     url: str | None = None
     timeout_seconds: float = 5.0
+    # Single shared name for "the body field carrying the app-context blob",
+    # used by the authorization hook and by request-context injection.
     context_field: str = "context"
 
 
@@ -150,6 +153,7 @@ class ServerConfig:
     hook: HookConfig = field(default_factory=HookConfig)
     tool_hook: ToolHookConfig = field(default_factory=ToolHookConfig)
     sql_policy: SqlPolicyConfig = field(default_factory=SqlPolicyConfig)
+    inject_request_context: bool = False
     admin_token: str | None = None
 
 
@@ -678,6 +682,14 @@ def _resolve_server(toml_data: dict[str, Any]) -> ServerConfig:
     else:
         enable_shell = bool(toml_section.get("enable_shell", False))
 
+    inject_env = os.environ.get("HARNESS_SERVER_INJECT_CONTEXT", "").lower()
+    if inject_env in {"1", "true", "yes"}:
+        inject_request_context = True
+    elif inject_env in {"0", "false", "no"}:
+        inject_request_context = False
+    else:
+        inject_request_context = bool(toml_section.get("inject_request_context", False))
+
     auth_modes, jwt = _resolve_auth_modes(toml_data)
 
     return ServerConfig(
@@ -689,6 +701,7 @@ def _resolve_server(toml_data: dict[str, Any]) -> ServerConfig:
         hook=_resolve_hook(toml_data),
         tool_hook=_resolve_tool_hook(toml_data),
         sql_policy=_resolve_sql_policy(toml_data),
+        inject_request_context=inject_request_context,
         admin_token=(
             os.environ.get("HARNESS_SERVER_ADMIN_TOKEN")
             or (str(v) if (v := toml_section.get("admin_token")) else None)

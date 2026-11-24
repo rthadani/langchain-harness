@@ -235,6 +235,92 @@ async def test_non_object_context_field_rejected(tmp_path, monkeypatch) -> None:
         assert seen == []
 
 
+class _ConfigCapturingAgent:
+    """Fake agent recording the config its turns are invoked with."""
+
+    def __init__(self) -> None:
+        self.configs: list[Any] = []
+
+    async def astream_events(
+        self, input_data: Any, config: Any, *, version: str
+    ):
+        self.configs.append(config)
+        yield {"event": "on_chat_model_stream", "data": {"chunk": _Chunk("ok")}}
+
+    async def aget_state(self, config: Any):
+        return type("State", (), {"values": {"messages": []}})()
+
+
+async def _create_session(env: dict, json_body: dict) -> str:
+    resp = await env["client"].post(
+        "/v1/sessions",
+        json=json_body,
+        headers={"X-User-Id": "alice"},
+    )
+    assert resp.status_code == 200
+    return resp.json()["session_id"]
+
+
+@pytest.mark.asyncio
+async def test_message_route_stamps_context_into_agent_config(
+    tmp_path, monkeypatch
+) -> None:
+    """The message route reads the body context and forwards it to the turn."""
+    async with _app_client(tmp_path, monkeypatch, config=_trust_config()) as env:
+        _hook_app(env, lambda request: httpx.Response(200, json={"allowed": True}))
+        agent = _ConfigCapturingAgent()
+        env["app"].state.get_agent = _FakeAgentCache(agent).get_agent
+        session_id = await _create_session(
+            env, {"title": "s", "context": {"tenant": "acme"}}
+        )
+
+        resp = await env["client"].post(
+            f"/v1/sessions/{session_id}/messages",
+            json={"content": "hi", "context": {"tenant": "acme"}},
+            headers={"X-User-Id": "alice"},
+        )
+        assert resp.status_code == 200
+        assert agent.configs, "message route should have streamed a turn"
+        configurable = agent.configs[0]["configurable"]
+        assert configurable["harness_request_context"] == {"tenant": "acme"}
+
+
+@pytest.mark.asyncio
+async def test_message_route_omits_context_key_without_context(
+    tmp_path, monkeypatch
+) -> None:
+    async with _app_client(tmp_path, monkeypatch, config=_trust_config()) as env:
+        _hook_app(env, lambda request: httpx.Response(200, json={"allowed": True}))
+        agent = _ConfigCapturingAgent()
+        env["app"].state.get_agent = _FakeAgentCache(agent).get_agent
+        session_id = await _create_session(env, {"title": "s"})
+
+        resp = await env["client"].post(
+            f"/v1/sessions/{session_id}/messages",
+            json={"content": "hi"},
+            headers={"X-User-Id": "alice"},
+        )
+        assert resp.status_code == 200
+        assert agent.configs
+        assert "harness_request_context" not in agent.configs[0]["configurable"]
+
+
+@pytest.mark.asyncio
+async def test_message_route_rejects_non_object_context(tmp_path, monkeypatch) -> None:
+    """The route-level reader raises the same 400 the hook would."""
+    async with _app_client(tmp_path, monkeypatch, config=_trust_config()) as env:
+        _hook_app(env, lambda request: httpx.Response(200, json={"allowed": True}))
+        session_id = await _create_session(env, {"title": "s"})
+
+        resp = await env["client"].post(
+            f"/v1/sessions/{session_id}/messages",
+            json={"content": "hi", "context": "nope"},
+            headers={"X-User-Id": "alice"},
+        )
+        assert resp.status_code == 400
+        assert "'context'" in resp.json()["detail"]
+
+
 @pytest.mark.asyncio
 async def test_context_field_name_configurable(tmp_path, monkeypatch) -> None:
     async with _app_client(tmp_path, monkeypatch, config=_trust_config()) as env:

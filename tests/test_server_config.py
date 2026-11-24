@@ -21,6 +21,7 @@ def _clear_keys(monkeypatch) -> None:
         monkeypatch.delenv(key, raising=False)
     for key in ("HARNESS_SERVER_HOST", "HARNESS_SERVER_PORT", "HARNESS_SERVER_ENABLE_SHELL"):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("HARNESS_SERVER_INJECT_CONTEXT", raising=False)
     for key in (
         "HARNESS_SERVER_AUTH_MODES",
         "HARNESS_SERVER_JWT_ISSUER",
@@ -89,6 +90,66 @@ def test_server_enable_shell_env_false(tmp_path: Path, monkeypatch) -> None:
     )
     config = resolve_config(tmp_path)
     assert config.server.enable_shell is False
+
+
+def test_server_inject_request_context_default_off(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    config = resolve_config(tmp_path)
+    assert config.server.inject_request_context is False
+
+
+def test_server_inject_request_context_from_toml(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    (tmp_path / "harness.toml").write_text(
+        "[server]\ninject_request_context = true\n",
+        encoding="utf-8",
+    )
+    config = resolve_config(tmp_path)
+    assert config.server.inject_request_context is True
+
+
+def test_server_inject_request_context_env_overrides_toml(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    monkeypatch.setenv("HARNESS_SERVER_INJECT_CONTEXT", "true")
+    (tmp_path / "harness.toml").write_text(
+        "[server]\ninject_request_context = false\n",
+        encoding="utf-8",
+    )
+    config = resolve_config(tmp_path)
+    assert config.server.inject_request_context is True
+
+
+def test_server_inject_request_context_env_false_overrides_toml(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    monkeypatch.setenv("HARNESS_SERVER_INJECT_CONTEXT", "false")
+    (tmp_path / "harness.toml").write_text(
+        "[server]\ninject_request_context = true\n",
+        encoding="utf-8",
+    )
+    config = resolve_config(tmp_path)
+    assert config.server.inject_request_context is False
+
+
+def test_server_inject_request_context_env_empty_falls_through_to_toml(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    monkeypatch.setenv("HARNESS_SERVER_INJECT_CONTEXT", "")
+    (tmp_path / "harness.toml").write_text(
+        "[server]\ninject_request_context = true\n",
+        encoding="utf-8",
+    )
+    config = resolve_config(tmp_path)
+    assert config.server.inject_request_context is True
 
 
 def test_server_invalid_port_falls_back(tmp_path: Path, monkeypatch) -> None:

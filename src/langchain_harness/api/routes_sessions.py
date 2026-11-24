@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from langchain_harness.api.auth import get_current_user
+from langchain_harness.api.authorizer import extract_request_context
 from langchain_harness.api.schemas import (
     HistoryMessage,
     MessageCreate,
@@ -124,11 +125,19 @@ async def send_message(
     thread_id = row["thread_id"]
     user_id = user["user_id"]
     agent = await request.app.state.get_agent(user_id)
+    context = await extract_request_context(
+        request, request.app.state.config.server.hook.context_field
+    )
 
     async def _stream():
         try:
             async for chunk in stream_sse_response(
-                agent, body.content, thread_id, request, user_id=user_id
+                agent,
+                body.content,
+                thread_id,
+                request,
+                user_id=user_id,
+                context=context or None,
             ):
                 yield chunk
         finally:

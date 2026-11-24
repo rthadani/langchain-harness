@@ -23,6 +23,7 @@ async def stream_sse_response(
     request: Request,
     *,
     user_id: str | None = None,
+    context: dict[str, Any] | None = None,
 ) -> AsyncIterator[str]:
     """Stream agent events as SSE, cancelling on client disconnect.
 
@@ -39,6 +40,7 @@ async def stream_sse_response(
                 thread_id,
                 user_id=user_id,
                 cancel_outcome="client_disconnect",
+                context=context,
             ):
                 etype = event["type"]
                 if etype == "token":

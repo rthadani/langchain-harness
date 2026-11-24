@@ -16,6 +16,7 @@ from uuid import uuid4
 from langchain_core.messages import HumanMessage
 
 from langchain_harness import prompts as _prompts
+from langchain_harness.context_middleware import HARNESS_REQUEST_CONTEXT_KEY
 from langchain_harness.tracing import TurnMetricsHandler, app_version, record_metrics
 
 logger = logging.getLogger(__name__)
@@ -33,6 +34,7 @@ async def stream_turn_events(
     metadata: dict[str, Any] | None = None,
     cancel_outcome: str = "cancelled",
     metrics_path: Path | None = None,
+    context: dict[str, Any] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Stream normalized events from a single agent turn.
 
@@ -53,7 +55,10 @@ async def stream_turn_events(
     run_id = uuid4()
     handler = TurnMetricsHandler(run_id, thread_id, user_id)
     config: dict[str, Any] = {
-        "configurable": {"thread_id": thread_id},
+        "configurable": {
+            "thread_id": thread_id,
+            **({HARNESS_REQUEST_CONTEXT_KEY: context} if context else {}),
+        },
         "run_id": run_id,
         "run_name": "harness_turn",
         "callbacks": [handler],

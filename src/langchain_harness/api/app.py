@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 
 from langchain_harness.agent_builder import _build_backend, build_agent, build_model
 from langchain_harness.config import Config
+from langchain_harness.context_middleware import ContextInjectionMiddleware
 from langchain_harness.discovery import discover_agents
 from langchain_harness.mcp_loader import load_mcp_connections
 from langchain_harness.api.auth import build_auth
@@ -175,6 +176,11 @@ class UserAgentCache:
                 self.store.checkpointer(user_id)
             )
             tool_gate = build_tool_gate(self.config.server, user_id, hook=self.tool_hook)
+            extra_middleware: list[Any] = []
+            if tool_gate is not None:
+                extra_middleware.append(tool_gate)
+            if self.config.server.inject_request_context:
+                extra_middleware.append(ContextInjectionMiddleware())
             if tool_gate is not None:
                 logger.info(
                     "Tool gate active for user %s (hook=%s, sql_policy=%s)",
@@ -194,7 +200,7 @@ class UserAgentCache:
                 tools_override=tools_override,
                 backend=backend,
                 agents_override=agent_paths,
-                extra_middleware=[tool_gate] if tool_gate is not None else None,
+                extra_middleware=extra_middleware or None,
             )
         except Exception:
             await stack.aclose()

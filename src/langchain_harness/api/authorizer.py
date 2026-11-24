@@ -66,6 +66,46 @@ def _import_httpx() -> Any:
     return httpx
 
 
+async def extract_request_context(
+    request: Request, context_field: str = "context"
+) -> dict[str, Any]:
+    """Read the application-context blob from the request body.
+
+    No body, a non-JSON body, or a non-object body simply yields an empty
+    context: the hook decides, it is not the harness's job to police the body
+    shape here. (Caveat: a future handler that streams a raw upload body
+    would conflict with this read.) A ``context_field`` that is present but
+    not a JSON object raises 400. Starlette caches the body after the first
+    read, so multiple readers parse the cached bytes without re-reading the
+    stream.
+    """
+    body = await request.body()
+    if not body:
+        return {}
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        logger.debug("Request body is not JSON; sending empty context to the hook")
+        return {}
+    if not isinstance(parsed, dict):
+        logger.debug(
+            "Request body JSON is not an object; sending empty context to the hook"
+        )
+        return {}
+    context = parsed.get(context_field)
+    if context is None:
+        return {}
+    if not isinstance(context, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Request body field {context_field!r} must be "
+                "a JSON object"
+            ),
+        )
+    return context
+
+
 class HookAuthorizer:
     """Calls the external authorization hook for every authenticated request."""
 
@@ -154,40 +194,8 @@ class HookAuthorizer:
         )
 
     async def _extract_context(self, request: Request) -> dict[str, Any]:
-        """Read the application-context blob from the request body.
-
-        Starlette caches the body after this read, so handlers that parse the
-        same body afterwards still work. (Caveat: a future handler that
-        streams a raw upload body would conflict with this read.) No body, a
-        non-JSON body, or a non-object body simply yields an empty context:
-        the hook decides, it is not the harness's job to police the body
-        shape here.
-        """
-        body = await request.body()
-        if not body:
-            return {}
-        try:
-            parsed = json.loads(body)
-        except ValueError:
-            logger.debug("Request body is not JSON; sending empty context to the hook")
-            return {}
-        if not isinstance(parsed, dict):
-            logger.debug(
-                "Request body JSON is not an object; sending empty context to the hook"
-            )
-            return {}
-        context = parsed.get(self.config.context_field)
-        if context is None:
-            return {}
-        if not isinstance(context, dict):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=(
-                    f"Request body field {self.config.context_field!r} must be "
-                    "a JSON object"
-                ),
-            )
-        return context
+        """Read the application-context blob from the request body."""
+        return await extract_request_context(request, self.config.context_field)
 
     def _parse_decision(self, response: Any) -> tuple[bool, str | None] | None:
         """Return ``(allowed, reason)``, or ``None`` for a malformed decision."""
