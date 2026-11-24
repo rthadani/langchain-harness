@@ -266,9 +266,16 @@ def build_auth(config: ServerConfig) -> AuthChain:
 
 
 async def get_current_user(request: Request) -> dict[str, Any]:
-    """FastAPI dependency: resolve the request to a user dict.
+    """FastAPI dependency: resolve the request to a user dict, then run the
+    optional authorization hook.
 
-    Raises 400 (missing credential under ``trust``), 401 (invalid token), or
-    503 (identity provider unreachable).
+    Raises 400 (missing credential under ``trust``, or a non-object context
+    field), 401 (invalid token, or the hook rejected the credentials), 403
+    (the hook denied the request), or 503 (identity provider or hook
+    unreachable).
     """
-    return await request.app.state.auth.authenticate(request)
+    user = await request.app.state.auth.authenticate(request)
+    authorizer = getattr(request.app.state, "authz", None)
+    if authorizer is not None:
+        await authorizer.authorize(request, user)
+    return user

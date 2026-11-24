@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import tomllib
 
@@ -87,6 +89,56 @@ class JwtConfig:
 
 
 @dataclass(frozen=True)
+class HookConfig:
+    """External authorization hook that gates every request before acceptance.
+
+    When ``url`` is set, each authenticated request is forwarded to the hook
+    together with the bearer token (when present) and the JSON
+    application-context blob taken from the request body. The request only
+    proceeds when the hook answers ``{"allowed": true}``; see
+    ``langchain_harness.api.authorizer`` for the wire contract.
+    """
+
+    url: str | None = None
+    timeout_seconds: float = 5.0
+    context_field: str = "context"
+
+
+@dataclass(frozen=True)
+class ToolHookConfig:
+    """External authorization hook that gates every tool invocation.
+
+    When ``url`` is set, each tool call is forwarded to the hook together
+    with the caller's user id and the tool arguments. The call only executes
+    when the hook answers ``{"allowed": true}``; see
+    ``langchain_harness.api.tool_hook`` for the wire contract.
+    """
+
+    url: str | None = None
+    timeout_seconds: float = 3.0
+
+
+@dataclass(frozen=True)
+class SqlPolicyConfig:
+    """SQL policy gate for generic SQL tools (e.g. a Databricks query MCP).
+
+    Static schema knowledge lives here: which tables are policy-protected and
+    which column of each carries the entitlement filter. Per-user entitlement
+    values come from ``scope_url`` (external authz service) or ``dev_scopes``
+    (static mapping for development/tests). The gate rewrites the SQL so the
+    WHERE clause ceiling is authored by policy, never by the model or user.
+    """
+
+    tool_pattern: str = "(?i).*sql.*"
+    sql_argument: str = "sql"
+    protected_tables: tuple[tuple[str, str], ...] = ()  # (table, policy column)
+    scope_url: str | None = None
+    scope_timeout_seconds: float = 3.0
+    # (user_id, {table: (value, ...)}); key "*" matches any unlisted user.
+    dev_scopes: tuple[tuple[str, dict[str, tuple[str, ...]]], ...] = ()
+
+
+@dataclass(frozen=True)
 class ServerConfig:
     """Configuration for the multi-user web API server."""
 
@@ -95,6 +147,9 @@ class ServerConfig:
     enable_shell: bool = False
     auth_modes: tuple[str, ...] = ("trust",)
     jwt: JwtConfig = field(default_factory=JwtConfig)
+    hook: HookConfig = field(default_factory=HookConfig)
+    tool_hook: ToolHookConfig = field(default_factory=ToolHookConfig)
+    sql_policy: SqlPolicyConfig = field(default_factory=SqlPolicyConfig)
     admin_token: str | None = None
 
 
@@ -372,6 +427,237 @@ def _resolve_auth_modes(toml_data: dict[str, Any]) -> tuple[tuple[str, ...], Jwt
     return modes, jwt
 
 
+def _resolve_hook(toml_data: dict[str, Any]) -> HookConfig:
+    """Build a ``HookConfig`` from the ``[server.hook]`` TOML section."""
+    server_section = toml_data.get("server", {})
+    if not isinstance(server_section, dict):
+        server_section = {}
+    section = server_section.get("hook", {})
+    if not isinstance(section, dict):
+        section = {}
+
+    defaults = HookConfig()
+    url = os.environ.get("HARNESS_SERVER_HOOK_URL") or section.get("url") or defaults.url
+    timeout = _parse_float(
+        os.environ.get("HARNESS_SERVER_HOOK_TIMEOUT_SECONDS")
+        or section.get("timeout_seconds")
+    )
+    # Empty-string env vars fall through to TOML via the ``or`` chain (same
+    # quirk as ``_resolve_jwt``). A present-but-empty value from either source
+    # is a deployment mistake and is rejected instead of silently becoming the
+    # default field name.
+    raw_context_field = (
+        os.environ.get("HARNESS_SERVER_HOOK_CONTEXT_FIELD")
+        or section.get("context_field")
+    )
+    if raw_context_field is not None and not str(raw_context_field).strip():
+        print(
+            "Error: [server.hook] context_field must be a non-empty field name.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    context_field = (
+        str(raw_context_field) if raw_context_field is not None else defaults.context_field
+    )
+
+    if url is not None:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            print(
+                f"Error: [server.hook] url {url!r} is not a valid http(s) URL.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+
+    return HookConfig(
+        url=url,
+        timeout_seconds=defaults.timeout_seconds if timeout is None else timeout,
+        context_field=context_field,
+    )
+
+
+def _resolve_tool_hook(toml_data: dict[str, Any]) -> ToolHookConfig:
+    """Build a ``ToolHookConfig`` from the ``[server.tool_hook]`` TOML section."""
+    server_section = toml_data.get("server", {})
+    if not isinstance(server_section, dict):
+        server_section = {}
+    section = server_section.get("tool_hook", {})
+    if not isinstance(section, dict):
+        section = {}
+
+    defaults = ToolHookConfig()
+    url = (
+        os.environ.get("HARNESS_SERVER_TOOL_HOOK_URL")
+        or section.get("url")
+        or defaults.url
+    )
+    timeout = _parse_float(
+        os.environ.get("HARNESS_SERVER_TOOL_HOOK_TIMEOUT_SECONDS")
+        or section.get("timeout_seconds")
+    )
+
+    if url is not None:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            print(
+                f"Error: [server.tool_hook] url {url!r} is not a valid http(s) URL.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+
+    return ToolHookConfig(
+        url=url,
+        timeout_seconds=defaults.timeout_seconds if timeout is None else timeout,
+    )
+
+
+def _resolve_sql_policy(toml_data: dict[str, Any]) -> SqlPolicyConfig:
+    """Build a ``SqlPolicyConfig`` from the ``[server.sql_policy]`` TOML section.
+
+    Raises ``SystemExit`` for configuration that would silently weaken the
+    gate: an unmatchable ``tool_pattern``, a protected table with no policy
+    column, or protected tables with no entitlement source (the gate would
+    deny every query).
+    """
+    server_section = toml_data.get("server", {})
+    if not isinstance(server_section, dict):
+        server_section = {}
+    section = server_section.get("sql_policy", {})
+    if not isinstance(section, dict):
+        section = {}
+
+    defaults = SqlPolicyConfig()
+    tool_pattern = (
+        os.environ.get("HARNESS_SERVER_SQL_POLICY_TOOL_PATTERN")
+        or section.get("tool_pattern")
+        or defaults.tool_pattern
+    )
+    sql_argument = (
+        os.environ.get("HARNESS_SERVER_SQL_POLICY_SQL_ARGUMENT")
+        or section.get("sql_argument")
+        or defaults.sql_argument
+    )
+    scope_url = (
+        os.environ.get("HARNESS_SERVER_SQL_POLICY_SCOPE_URL")
+        or section.get("scope_url")
+        or defaults.scope_url
+    )
+    scope_timeout = _parse_float(
+        os.environ.get("HARNESS_SERVER_SQL_POLICY_SCOPE_TIMEOUT_SECONDS")
+        or section.get("scope_timeout_seconds")
+    )
+
+    if not str(tool_pattern).strip() or _compile_pattern(tool_pattern) is None:
+        print(
+            f"Error: [server.sql_policy] tool_pattern {tool_pattern!r} is not a "
+            "usable regular expression.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    if not str(sql_argument).strip():
+        print(
+            "Error: [server.sql_policy] sql_argument must be a non-empty argument name.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    if scope_url is not None:
+        parsed = urlparse(scope_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            print(
+                f"Error: [server.sql_policy] scope_url {scope_url!r} is not a "
+                "valid http(s) URL.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+
+    raw_tables = section.get("protected_tables") or {}
+    if not isinstance(raw_tables, dict):
+        print(
+            "Error: [server.sql_policy] protected_tables must be a table of "
+            "[table] sections with a 'column' key.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    protected_tables: list[tuple[str, str]] = []
+    for table, spec in raw_tables.items():
+        if (
+            not isinstance(spec, dict)
+            or not isinstance(spec.get("column"), str)
+            or not spec["column"].strip()
+            or not str(table).strip()
+        ):
+            print(
+                f"Error: [server.sql_policy] protected_tables entry {table!r} "
+                "must map a table name to a non-empty string 'column'.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        protected_tables.append((str(table), str(spec["column"])))
+
+    raw_scopes = section.get("dev_scopes") or {}
+    if not isinstance(raw_scopes, dict):
+        print(
+            "Error: [server.sql_policy] dev_scopes must be a [user] table of "
+            "tables mapping table names to value lists.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    dev_scopes: list[tuple[str, dict[str, tuple[str, ...]]]] = []
+    for user, tables in raw_scopes.items():
+        if not isinstance(tables, dict):
+            print(
+                f"Error: [server.sql_policy] dev_scopes entry for user {user!r} "
+                "must map table names to lists of values.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        normalized: dict[str, tuple[str, ...]] = {}
+        for table, values in tables.items():
+            if not isinstance(values, list) or not all(
+                isinstance(v, (str, int, float)) and not isinstance(v, bool)
+                for v in values
+            ):
+                print(
+                    f"Error: [server.sql_policy] dev_scopes values for user "
+                    f"{user!r}, table {table!r} must be a list of strings or "
+                    "numbers.",
+                    file=sys.stderr,
+                )
+                raise SystemExit(1)
+            # Values keep their TOML type (str/int/float): the gate renders
+            # them as SQL string or number literals accordingly.
+            normalized[str(table)] = tuple(values)
+        dev_scopes.append((str(user), normalized))
+
+    if protected_tables and scope_url is None and not dev_scopes:
+        print(
+            "Error: [server.sql_policy] protected_tables requires an entitlement "
+            "source: set scope_url or dev_scopes, otherwise every query would "
+            "be denied.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    return SqlPolicyConfig(
+        tool_pattern=str(tool_pattern),
+        sql_argument=str(sql_argument),
+        protected_tables=tuple(protected_tables),
+        scope_url=scope_url,
+        scope_timeout_seconds=(
+            defaults.scope_timeout_seconds if scope_timeout is None else scope_timeout
+        ),
+        dev_scopes=tuple(dev_scopes),
+    )
+
+
+def _compile_pattern(pattern: str) -> re.Pattern[str] | None:
+    """Compile *pattern*, returning ``None`` when it is not a valid regex."""
+    try:
+        return re.compile(pattern)
+    except re.error:
+        return None
+
+
 def _resolve_server(toml_data: dict[str, Any]) -> ServerConfig:
     """Build a ``ServerConfig`` from [server] TOML and env vars."""
     toml_section = toml_data.get("server", {})
@@ -400,6 +686,9 @@ def _resolve_server(toml_data: dict[str, Any]) -> ServerConfig:
         enable_shell=enable_shell,
         auth_modes=auth_modes,
         jwt=jwt,
+        hook=_resolve_hook(toml_data),
+        tool_hook=_resolve_tool_hook(toml_data),
+        sql_policy=_resolve_sql_policy(toml_data),
         admin_token=(
             os.environ.get("HARNESS_SERVER_ADMIN_TOKEN")
             or (str(v) if (v := toml_section.get("admin_token")) else None)

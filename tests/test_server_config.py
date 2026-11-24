@@ -6,7 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from langchain_harness.config import Config, ServerConfig, resolve_config
+from langchain_harness.config import (
+    Config,
+    HookConfig,
+    ServerConfig,
+    SqlPolicyConfig,
+    ToolHookConfig,
+    resolve_config,
+)
 
 
 def _clear_keys(monkeypatch) -> None:
@@ -23,6 +30,15 @@ def _clear_keys(monkeypatch) -> None:
         "HARNESS_SERVER_JWT_JWKS_URL",
         "HARNESS_SERVER_JWT_CLOCK_SKEW_SECONDS",
         "HARNESS_SERVER_JWT_DISCOVERY_TIMEOUT_SECONDS",
+        "HARNESS_SERVER_HOOK_URL",
+        "HARNESS_SERVER_HOOK_TIMEOUT_SECONDS",
+        "HARNESS_SERVER_HOOK_CONTEXT_FIELD",
+        "HARNESS_SERVER_TOOL_HOOK_URL",
+        "HARNESS_SERVER_TOOL_HOOK_TIMEOUT_SECONDS",
+        "HARNESS_SERVER_SQL_POLICY_TOOL_PATTERN",
+        "HARNESS_SERVER_SQL_POLICY_SQL_ARGUMENT",
+        "HARNESS_SERVER_SQL_POLICY_SCOPE_URL",
+        "HARNESS_SERVER_SQL_POLICY_SCOPE_TIMEOUT_SECONDS",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -248,3 +264,273 @@ def test_config_discovery_timeout_zero_preserved(
     )
     config = resolve_config(tmp_path)
     assert config.server.jwt.discovery_timeout_seconds == 0.0
+
+
+def test_server_hook_config_defaults(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    config = resolve_config(tmp_path)
+    assert config.server.hook == HookConfig()
+
+
+def test_server_hook_config_from_toml(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    (tmp_path / "harness.toml").write_text(
+        "[server.hook]\n"
+        "url = 'http://authz.example.com/authorize'\n"
+        "timeout_seconds = 2.5\n"
+        "context_field = 'app'\n",
+        encoding="utf-8",
+    )
+    config = resolve_config(tmp_path)
+    hook = config.server.hook
+    assert hook.url == "http://authz.example.com/authorize"
+    assert hook.timeout_seconds == 2.5
+    assert hook.context_field == "app"
+
+
+def test_server_hook_env_overrides_toml(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    monkeypatch.setenv("HARNESS_SERVER_HOOK_URL", "http://env.example.com/authorize")
+    monkeypatch.setenv("HARNESS_SERVER_HOOK_TIMEOUT_SECONDS", "3.0")
+    (tmp_path / "harness.toml").write_text(
+        "[server.hook]\n"
+        "url = 'http://authz.example.com/authorize'\n"
+        "timeout_seconds = 2.5\n"
+        "context_field = 'app'\n",
+        encoding="utf-8",
+    )
+    config = resolve_config(tmp_path)
+    hook = config.server.hook
+    assert hook.url == "http://env.example.com/authorize"
+    assert hook.timeout_seconds == 3.0
+    assert hook.context_field == "app"
+
+
+def test_server_hook_invalid_url_exits(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    for bad_url in ("not-a-url", "ftp://x/y"):
+        (tmp_path / "harness.toml").write_text(
+            f"[server.hook]\nurl = '{bad_url}'\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(SystemExit):
+            resolve_config(tmp_path)
+
+
+def test_server_hook_empty_context_field_exits(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    (tmp_path / "harness.toml").write_text(
+        "[server.hook]\ncontext_field = ''\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit):
+        resolve_config(tmp_path)
+
+
+# --- [server.tool_hook] ---
+
+
+def test_server_tool_hook_defaults(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    config = resolve_config(tmp_path)
+    assert config.server.tool_hook == ToolHookConfig()
+
+
+def test_server_tool_hook_from_toml(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    (tmp_path / "harness.toml").write_text(
+        "[server.tool_hook]\n"
+        "url = 'http://authz.example.com/tool-authorize'\n"
+        "timeout_seconds = 1.5\n",
+        encoding="utf-8",
+    )
+    config = resolve_config(tmp_path)
+    assert config.server.tool_hook == ToolHookConfig(
+        url="http://authz.example.com/tool-authorize", timeout_seconds=1.5
+    )
+
+
+def test_server_tool_hook_env_overrides_toml(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    monkeypatch.setenv("HARNESS_SERVER_TOOL_HOOK_URL", "http://env.example.com/hook")
+    monkeypatch.setenv("HARNESS_SERVER_TOOL_HOOK_TIMEOUT_SECONDS", "2.0")
+    (tmp_path / "harness.toml").write_text(
+        "[server.tool_hook]\nurl = 'http://authz.example.com/hook'\n",
+        encoding="utf-8",
+    )
+    config = resolve_config(tmp_path)
+    assert config.server.tool_hook.url == "http://env.example.com/hook"
+    assert config.server.tool_hook.timeout_seconds == 2.0
+
+
+def test_server_tool_hook_invalid_url_exits(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    for bad_url in ("not-a-url", "ftp://x/y"):
+        (tmp_path / "harness.toml").write_text(
+            f"[server.tool_hook]\nurl = '{bad_url}'\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(SystemExit):
+            resolve_config(tmp_path)
+
+
+# --- [server.sql_policy] ---
+
+
+def test_server_sql_policy_defaults(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    config = resolve_config(tmp_path)
+    assert config.server.sql_policy == SqlPolicyConfig()
+
+
+def test_server_sql_policy_from_toml(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    (tmp_path / "harness.toml").write_text(
+        "[server.sql_policy]\n"
+        "tool_pattern = '(?i).*query.*'\n"
+        "sql_argument = 'query'\n"
+        "scope_url = 'http://authz.example.com/scopes'\n"
+        "scope_timeout_seconds = 2.5\n"
+        "\n[server.sql_policy.protected_tables.equipment]\n"
+        "column = 'region'\n"
+        "\n[server.sql_policy.dev_scopes.alice]\n"
+        "equipment = ['us-east', 42]\n",
+        encoding="utf-8",
+    )
+    config = resolve_config(tmp_path)
+    policy = config.server.sql_policy
+    assert policy.tool_pattern == "(?i).*query.*"
+    assert policy.sql_argument == "query"
+    assert policy.scope_url == "http://authz.example.com/scopes"
+    assert policy.scope_timeout_seconds == 2.5
+    assert policy.protected_tables == (("equipment", "region"),)
+    # Values keep their TOML type: numbers must stay numbers.
+    assert policy.dev_scopes == (("alice", {"equipment": ("us-east", 42)}),)
+
+
+def test_server_sql_policy_env_overrides_toml(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    monkeypatch.setenv("HARNESS_SERVER_SQL_POLICY_TOOL_PATTERN", "(?i).*db.*")
+    monkeypatch.setenv("HARNESS_SERVER_SQL_POLICY_SQL_ARGUMENT", "query")
+    monkeypatch.setenv("HARNESS_SERVER_SQL_POLICY_SCOPE_URL", "http://env.example.com/scopes")
+    monkeypatch.setenv("HARNESS_SERVER_SQL_POLICY_SCOPE_TIMEOUT_SECONDS", "4.0")
+    (tmp_path / "harness.toml").write_text(
+        "[server.sql_policy]\n"
+        "tool_pattern = '(?i).*sql.*'\n"
+        "scope_url = 'http://authz.example.com/scopes'\n"
+        "scope_timeout_seconds = 2.5\n",
+        encoding="utf-8",
+    )
+    config = resolve_config(tmp_path)
+    policy = config.server.sql_policy
+    assert policy.tool_pattern == "(?i).*db.*"
+    assert policy.sql_argument == "query"
+    assert policy.scope_url == "http://env.example.com/scopes"
+    assert policy.scope_timeout_seconds == 4.0
+
+
+def test_server_sql_policy_bad_regex_exits(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    (tmp_path / "harness.toml").write_text(
+        "[server.sql_policy]\ntool_pattern = '([unclosed'\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit):
+        resolve_config(tmp_path)
+
+
+def test_server_sql_policy_empty_sql_argument_exits(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    (tmp_path / "harness.toml").write_text(
+        "[server.sql_policy]\nsql_argument = '  '\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit):
+        resolve_config(tmp_path)
+
+
+def test_server_sql_policy_bad_scope_url_exits(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    (tmp_path / "harness.toml").write_text(
+        "[server.sql_policy]\nscope_url = 'gopher://x'\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit):
+        resolve_config(tmp_path)
+
+
+def test_server_sql_policy_protected_table_without_column_exits(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    (tmp_path / "harness.toml").write_text(
+        "[server.sql_policy]\n"
+        "dev_scopes = {}\n"
+        "\n[server.sql_policy.protected_tables.equipment]\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit):
+        resolve_config(tmp_path)
+
+
+def test_server_sql_policy_dev_scopes_bad_values_exits(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    (tmp_path / "harness.toml").write_text(
+        "[server.sql_policy]\n"
+        "\n[server.sql_policy.dev_scopes.alice]\n"
+        "equipment = ['ok']\n"
+        "other = [['nested']]\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit):
+        resolve_config(tmp_path)
+
+
+def test_server_sql_policy_protected_tables_without_scope_source_exits(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    (tmp_path / "harness.toml").write_text(
+        "[server.sql_policy]\n"
+        "\n[server.sql_policy.protected_tables.equipment]\n"
+        "column = 'region'\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit):
+        resolve_config(tmp_path)
+
+
+def test_server_sql_policy_protected_tables_with_dev_scopes_accepted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    (tmp_path / "harness.toml").write_text(
+        "[server.sql_policy]\n"
+        "\n[server.sql_policy.protected_tables.equipment]\n"
+        "column = 'region'\n"
+        "\n[server.sql_policy.dev_scopes.\"*\"]\n"
+        "equipment = ['public']\n",
+        encoding="utf-8",
+    )
+    config = resolve_config(tmp_path)
+    assert config.server.sql_policy.protected_tables == (("equipment", "region"),)
+    assert config.server.sql_policy.dev_scopes == (("*", {"equipment": ("public",)}),)

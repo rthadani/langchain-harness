@@ -114,3 +114,102 @@ JWT mode requires both `issuer` and `audience` to be set; configuration that omi
 Signing keys are fetched from the issuer's OIDC discovery document (`<issuer>/.well-known/openid-configuration`) unless `jwks_url` is set. Only asymmetric algorithms are supported: `RS256`/`RS384`/`RS512`, `ES256`/`ES384`/`ES512`, `PS256`/`PS384`/`PS512`, and `EdDSA`. HMAC (`HS*`) and `none` are forbidden — the verifier uses the issuer's public keys, so accepting a shared-secret algorithm would let anyone forge tokens.
 
 Env overrides: `HARNESS_SERVER_JWT_ISSUER`, `HARNESS_SERVER_JWT_AUDIENCE`, `HARNESS_SERVER_JWT_USER_CLAIM`, `HARNESS_SERVER_JWT_ALGORITHMS`, `HARNESS_SERVER_JWT_JWKS_URL`, `HARNESS_SERVER_JWT_CLOCK_SKEW_SECONDS`, `HARNESS_SERVER_JWT_DISCOVERY_TIMEOUT_SECONDS`.
+
+### Authorization hook
+
+Authentication answers *who is calling*; the optional authorization hook answers *whether the call may proceed*. When configured, every authenticated request is forwarded to an external service, and it only proceeds on an explicit allow decision:
+
+```toml
+[server.hook]
+url = "https://authz.example.com/authorize"
+timeout_seconds = 5.0
+context_field = "context"
+```
+
+The hook receives a JSON POST with these fields:
+
+| Field | Value |
+| --- | --- |
+| `user_id` | the resolved harness user id |
+| `token` | the raw bearer JWT, or `null` under `trust` mode |
+| `context` | the JSON object the caller put in the request body under `context_field` (`{}` when absent) |
+| `method` | the HTTP method |
+| `path` | the request path |
+
+Decision contract: `200` + `{"allowed": true}` lets the request proceed; `{"allowed": false, "reason": "..."}` is rejected with 403 and the hook's reason; a hook answer of `401`/`403` is forwarded to the client as-is (with its `reason` when present); any other status, a timeout, or an unreachable hook fails closed with 503. One attempt, no retries.
+
+`context` is caller-supplied and must be treated as hints; the JWT is the verified credential. Send the hook over https or loopback.
+
+The hook gates every route that uses `get_current_user` (`/v1/sessions`, `/v1/published`); it does not gate `/v1/admin` (static operator token) or `/healthz`/`/readyz`. It sees the request, not the semantics of a chat message: resource-level decisions (for example, which equipment ids a user may read) must be enforced where the resource is fetched (tool/MCP layer).
+
+The hook needs httpx at runtime (included in the `jwt` extra); startup fails fast if the hook is configured without it.
+
+Env overrides: `HARNESS_SERVER_HOOK_URL`, `HARNESS_SERVER_HOOK_TIMEOUT_SECONDS`, `HARNESS_SERVER_HOOK_CONTEXT_FIELD`.
+
+### Tool-call authorization hook
+
+Where the authorization hook above gates HTTP requests, this hook gates **every tool invocation** before it runs — MCP tools, backend built-ins, draft tools, and every published subagent's tools (subagents run their own tool loops and get the same middleware). When configured, each tool call is forwarded as a JSON POST:
+
+```json
+{"user_id": "alice", "tool": "databricks__sql_query", "args": {"sql": "SELECT 1"}}
+```
+
+Decision contract:
+
+| Hook answer | Result |
+| --- | --- |
+| `200` `{"allowed": true}` | tool runs |
+| `200` `{"allowed": true, "args": {...}}` | tool runs with the replacement args |
+| `200` `{"allowed": false, "reason": "..."}` | denied; the reason reaches the model (capped at 200 characters) |
+| `200` without a boolean `allowed` | denied (fail closed) |
+| `401`/`403` with JSON `reason` | denied with that reason |
+| any other status, timeout, or connection failure | denied (fail closed) |
+
+Fail closed: an authorization outage denies tool calls rather than letting them through. A denial is returned to the model as a structured tool error — it never crashes the turn. Internal failures are logged server-side only; the model sees a capped reason or a generic message. Replacement args come from your own authz service and are shape-checked only — the tool's own args schema still validates at execution.
+
+Each gated tool call therefore makes up to two extra network hops (the SQL policy gate's scope fetch below, plus this hook). Caching is a known future optimization, not implemented in v1.
+
+```toml
+[server.tool_hook]
+url = "https://authz.example.com/tool-authorize"
+timeout_seconds = 3.0
+```
+
+Env overrides: `HARNESS_SERVER_TOOL_HOOK_URL`, `HARNESS_SERVER_TOOL_HOOK_TIMEOUT_SECONDS`. The hook needs httpx at runtime (included in the `jwt` extra); startup fails fast if configured without it.
+
+Known limitation: the gate wraps tools the harness executes client-side. Provider-side dict tools (not used by the harness today) would bypass it.
+
+### SQL policy gate
+
+The SQL policy gate is the first plugin on the tool-call hook pipeline: it reviews the SQL argument of a generic SQL tool (e.g. a Databricks query MCP) and rewrites it so the WHERE ceiling is authored by policy, never by the model or the user. Ordering: the local gate rewrites first, then the external tool hook sees the rewritten args.
+
+Semantics: a gated tool call must be a **single read-only SELECT** (INSERT/UPDATE/DELETE/CREATE/DROP/MERGE/USE and friends are denied, including nested inside CTEs), must not contain functions sqlglot cannot model (unknown functions are denied — a deliberate fail-closed posture that may reject exotic-but-legitimate Databricks functions), and every referenced table must be in the user's scope (deny-by-default table allowlist). For protected tables the gate injects `AND <policy_column> IN (...)` on every read of the table, including CTE bodies, derived subqueries, joins, and UNION arms. Rewrites are built through the sqlglot AST, so entitlement values are escaped, never string-formatted.
+
+```toml
+[server.sql_policy]
+tool_pattern = "(?i).*sql.*"          # which tools are gated (regex, fullmatch)
+sql_argument = "sql"                  # which argument carries the SQL
+scope_url = "https://authz.example.com/scopes"  # per-user entitlement source
+scope_timeout_seconds = 3.0
+
+[server.sql_policy.protected_tables.equipment]
+column = "region"                     # entitlement filter column
+```
+
+Per-user entitlement values come from `scope_url` (POST `{"user_id": "alice"}` → `200` `{"equipment": ["us-east", "eu-west"]}`, a map of table name to arrays of scalar values) or from a static `dev_scopes` mapping for development and tests:
+
+```toml
+[server.sql_policy.dev_scopes.alice]
+equipment = ["us-east"]
+
+[server.sql_policy.dev_scopes."*"]
+equipment = ["public"]
+```
+
+**Warning:** the `"*"` wildcard grants its predicates to every unlisted user. It is a development convenience, not a default-deny posture for unknown users.
+
+Example: with the config above, the model's `SELECT * FROM equipment` executes as `SELECT * FROM equipment WHERE equipment.region IN ('us-east')`; an existing WHERE is ANDed. Denials reach the model as tool errors naming the table or operation ("table 'x' is not permitted", "no access to table 'x'"); scope-service outages deny with a generic message. Configuration mistakes fail fast at startup: an unmatchable `tool_pattern`, a protected table without a `column`, or protected tables with neither `scope_url` nor `dev_scopes` are rejected (the last would deny every query).
+
+Limitations, stated plainly: tables match on **bare name** — `equipment` and `other_schema.equipment` are the same table to the gate (schema/catalog not distinguished in v1); scopes are fetched per gated tool call with no caching (the named optimization for later); empty scope values on a protected table deny rather than mean unrestricted access.
+
+Install: `uv sync --extra sql` (or `pip install 'langchain-harness[sql]'`). If protected tables are configured without sqlglot, the server fails fast when the first user's agent is built.

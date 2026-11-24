@@ -16,11 +16,14 @@ from langchain_harness.config import Config
 from langchain_harness.discovery import discover_agents
 from langchain_harness.mcp_loader import load_mcp_connections
 from langchain_harness.api.auth import build_auth
+from langchain_harness.api.authorizer import build_authorizer
+from langchain_harness.api.tool_hook import build_tool_hook_authorizer
 from langchain_harness.api.routes_admin import router as admin_router
 from langchain_harness.api.routes_published import router as published_router
 from langchain_harness.api.routes_sessions import router as sessions_router
 from langchain_harness.published import make_draft_tools, published_agent_files
 from langchain_harness.store import Store, make_store
+from langchain_harness.tool_gate import build_tool_gate
 from langchain_harness.workspaces import (
     provision_user_workspace,
     workspace_memory_sources,
@@ -38,10 +41,17 @@ _MAX_RETIRED_STACKS = 32
 class UserAgentCache:
     """Manages per-user agent instances and checkpointer lifetimes."""
 
-    def __init__(self, cwd: Path, config: Config, store: Store) -> None:
+    def __init__(
+        self,
+        cwd: Path,
+        config: Config,
+        store: Store,
+        tool_hook: Any | None = None,
+    ) -> None:
         self.cwd = cwd
         self.config = config
         self.store = store
+        self.tool_hook = tool_hook
         self._cache: dict[str, Any] = {}  # user_id → agent
         self._stacks: dict[str, AsyncExitStack] = {}  # user_id → checkpointer scope
         self._retired_stacks: list[AsyncExitStack] = []
@@ -164,6 +174,14 @@ class UserAgentCache:
             checkpointer = await stack.enter_async_context(
                 self.store.checkpointer(user_id)
             )
+            tool_gate = build_tool_gate(self.config.server, user_id, hook=self.tool_hook)
+            if tool_gate is not None:
+                logger.info(
+                    "Tool gate active for user %s (hook=%s, sql_policy=%s)",
+                    user_id,
+                    self.tool_hook is not None,
+                    bool(self.config.server.sql_policy.protected_tables),
+                )
             agent = await build_agent(
                 self.config,
                 self.cwd,
@@ -176,6 +194,7 @@ class UserAgentCache:
                 tools_override=tools_override,
                 backend=backend,
                 agents_override=agent_paths,
+                extra_middleware=[tool_gate] if tool_gate is not None else None,
             )
         except Exception:
             await stack.aclose()
@@ -212,19 +231,33 @@ async def lifespan(app: FastAPI):
     await store.initialize()
     app.state.db = store
 
-    cache = UserAgentCache(cwd, config, store)
-    await cache.initialize_shared()
-    app.state.agent_cache = cache
-    app.state.get_agent = cache.get_agent
-
     app.state.auth = build_auth(config.server)
     logger.info(
         "Auth modes (in precedence order): %s", ", ".join(app.state.auth.modes)
     )
 
+    app.state.authz = build_authorizer(config.server)
+    if app.state.authz is not None:
+        logger.info("Authorization hook enabled: %s", config.server.hook.url)
+
+    app.state.tool_hook = build_tool_hook_authorizer(config.server)
+    if app.state.tool_hook is not None:
+        logger.info(
+            "Tool-call authorization hook enabled: %s", config.server.tool_hook.url
+        )
+
+    cache = UserAgentCache(cwd, config, store, tool_hook=app.state.tool_hook)
+    await cache.initialize_shared()
+    app.state.agent_cache = cache
+    app.state.get_agent = cache.get_agent
+
     try:
         yield
     finally:
+        if app.state.authz is not None:
+            await app.state.authz.aclose()
+        if app.state.tool_hook is not None:
+            await app.state.tool_hook.aclose()
         await cache.close_all()
         await store.close()
 

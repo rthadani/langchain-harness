@@ -242,6 +242,7 @@ async def build_agent(
     tools_override: list[BaseTool] | None = None,
     backend: Any | None = None,
     agents_override: list[Path] | None = None,
+    extra_middleware: list[Any] | None = None,
 ) -> Any:
     """Build a harness agent for *cwd*.
 
@@ -276,6 +277,12 @@ async def build_agent(
         Explicit agent definition file paths (skip agent discovery). The server
         passes global files first, then the user's published files; ``_load_subagents``
         keeps the first definition per name, so global agents win collisions.
+    extra_middleware:
+        Per-user middleware appended to the main agent AND to every subagent
+        spec (published subagents run their own ToolNode, so appending only
+        to the main agent would let them bypass the gate). Instances must be
+        safe to share across a user's main agent and subagents: they close
+        over that user's identity only.
     """
     if model is not None:
         _model = model
@@ -325,6 +332,12 @@ async def build_agent(
                 "middleware": [GuardrailMiddleware(guardrails_text)],
             },
         )
+
+    if extra_middleware:
+        # Specs are fresh dicts (built by _load_subagents, guardrails inserts
+        # copies), so extending them in place is safe.
+        for spec in subagents:
+            spec["middleware"] = [*spec.get("middleware", []), *extra_middleware]
 
     if tools_override is not None:
         mcp_tools = tools_override
@@ -376,6 +389,8 @@ async def build_agent(
                 "%s",
                 GUARDRAILS_FILENAME,
             )
+    if extra_middleware:
+        middleware.extend(extra_middleware)
 
     agent_kwargs: dict[str, Any] = {
         "model": _model,

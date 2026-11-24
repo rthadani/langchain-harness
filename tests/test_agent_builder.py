@@ -12,7 +12,9 @@ from langchain_harness.agent_builder import (
     build_eval_model,
     build_model,
 )
-from langchain_harness.config import CompactionConfig, Config, EvalConfig
+from langchain_harness.api.tool_hook import build_tool_hook_authorizer
+from langchain_harness.config import CompactionConfig, Config, EvalConfig, ServerConfig, ToolHookConfig
+from langchain_harness.tool_gate import ToolGateMiddleware, build_tool_gate
 
 
 def test_load_subagents_skips_missing_name_or_description(tmp_path: Path, caplog) -> None:
@@ -729,3 +731,105 @@ async def test_build_agent_agents_override_replaces_discovery(
 
     names = [spec["name"] for spec in captured["subagents"]]
     assert names == ["explicit"]
+
+
+# --- extra middleware (tool gate) wiring ---
+
+
+@pytest.mark.asyncio
+async def test_build_agent_appends_extra_middleware_to_main_and_subagents(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Per-user gate middleware reaches the main agent AND every subagent spec.
+
+    Published subagents run their own ToolNode, so appending only to the main
+    agent's middleware would let them bypass the gate.
+    """
+    captured: dict[str, Any] = {}
+
+    def fake_create_deep_agent(**kwargs: Any) -> object:
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(
+        "langchain_harness.agent_builder.create_deep_agent", fake_create_deep_agent
+    )
+    monkeypatch.setattr(
+        "langchain_harness.agent_builder.load_mcp_connections", lambda _path: {}
+    )
+
+    global_spec = _write_agent_file(
+        tmp_path / ".claude" / "agents" / "helper.md", "helper", "body"
+    )
+    user_spec = _write_agent_file(tmp_path / "user-agent.md", "published", "body")
+
+    config = Config(
+        provider="anthropic",
+        model="claude-3",
+        server=ServerConfig(tool_hook=ToolHookConfig(url="http://authz.test/hook")),
+    )
+    hook = build_tool_hook_authorizer(config.server)
+    assert hook is not None
+    gate = build_tool_gate(config.server, "alice", hook=hook)
+    assert isinstance(gate, ToolGateMiddleware)
+
+    try:
+        await build_agent(
+            config,
+            tmp_path,
+            checkpointer=object(),
+            enable_shell=False,
+            skills_override=[],
+            memory_override=[],
+            agents_override=[global_spec, user_spec],
+            extra_middleware=[gate],
+        )
+    finally:
+        await hook.aclose()
+
+    assert gate in captured["middleware"]
+    for spec in captured["subagents"]:
+        assert gate in spec["middleware"]
+    # One shared instance across main agent and subagents: it closes over
+    # user_id only.
+    main_gate = captured["middleware"][-1]
+    assert all(
+        spec["middleware"][-1] is main_gate for spec in captured["subagents"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_build_agent_without_extra_middleware_leaves_subagents_untouched(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_create_deep_agent(**kwargs: Any) -> object:
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(
+        "langchain_harness.agent_builder.create_deep_agent", fake_create_deep_agent
+    )
+    monkeypatch.setattr(
+        "langchain_harness.agent_builder.load_mcp_connections", lambda _path: {}
+    )
+
+    override = _write_agent_file(tmp_path / "override.md", "explicit", "body")
+
+    config = Config(provider="anthropic", model="claude-3")
+    await build_agent(
+        config,
+        tmp_path,
+        checkpointer=object(),
+        enable_shell=False,
+        skills_override=[],
+        memory_override=[],
+        agents_override=[override],
+    )
+
+    assert "middleware" not in captured
+    for spec in captured["subagents"]:
+        assert "middleware" not in spec
