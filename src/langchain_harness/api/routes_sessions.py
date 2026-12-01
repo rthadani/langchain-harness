@@ -128,6 +128,8 @@ async def send_message(
     context = await extract_request_context(
         request, request.app.state.config.server.hook.context_field
     )
+    answer_cache = await request.app.state.get_answer_cache(user_id)
+    use_cache = body.use_cache if body.use_cache is not None else True
 
     async def _stream():
         try:
@@ -138,6 +140,9 @@ async def send_message(
                 request,
                 user_id=user_id,
                 context=context or None,
+                answer_cache=answer_cache,
+                cache_scope=user_id,
+                use_cache=use_cache,
             ):
                 yield chunk
         finally:
@@ -176,7 +181,7 @@ async def compact_session(
     async def _stream():
         try:
             async for chunk in stream_sse_response(
-                agent, compact_prompt, thread_id, request, user_id=user_id
+                agent, compact_prompt, thread_id, request, user_id=user_id, use_cache=False
             ):
                 yield chunk
         finally:

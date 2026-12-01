@@ -9,8 +9,10 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from langchain_core.messages import AIMessage
 
 from langchain_harness import __version__
+from langchain_harness.caching import CacheHit
 from langchain_harness.events import stream_turn_events
 from langchain_harness.tracing import TurnMetricsHandler
 
@@ -20,14 +22,23 @@ METRICS_LOGGER = "langchain_harness.metrics"
 class _FakeAgent:
     """Yields pre-configured events from astream_events."""
 
-    def __init__(self, events: list[dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        events: list[dict[str, Any]],
+        *,
+        state: dict[str, Any] | None = None,
+    ) -> None:
         self._events = events
         self.calls: list[tuple[Any, Any, str]] = []
+        self.state = state if state is not None else {"messages": []}
 
     async def astream_events(self, input_data: Any, config: Any, *, version: str):
         self.calls.append((input_data, config, version))
         for event in self._events:
             yield event
+
+    async def aget_state(self, config: Any):
+        return type("State", (), {"values": self.state})()
 
 
 class _UsageMessage:
@@ -81,6 +92,30 @@ class _CallbackAgent:
 class _Chunk:
     def __init__(self, content: Any) -> None:
         self.content = content
+
+
+class _FakeCache:
+    """Offline answer cache stub for exercising cache-aware streaming paths."""
+
+    def __init__(self, hit: CacheHit | None = None) -> None:
+        self.hit = hit
+        self.lookups: list[tuple[str, str]] = []
+        self.stores: list[tuple[str, str, str, Any]] = []
+
+    async def lookup(self, scope: str, question: str) -> CacheHit | None:
+        self.lookups.append((scope, question))
+        return self.hit
+
+    async def store(
+        self,
+        scope: str,
+        question: str,
+        answer: str,
+        *,
+        model: Any = None,
+        tool_trace: Any = None,
+    ) -> None:
+        self.stores.append((scope, question, answer, tool_trace))
 
 
 @pytest.mark.asyncio
@@ -355,3 +390,166 @@ async def test_stream_turn_events_passes_tokens_without_node_metadata() -> None:
     token_events = [e for e in events if e["type"] == "token"]
     assert len(token_events) == 1
     assert token_events[0]["text"] == "hello"
+
+
+@pytest.mark.asyncio
+async def test_cache_hit_bootstraps_prompt_and_still_runs(caplog) -> None:
+    caplog.set_level(logging.INFO, logger=METRICS_LOGGER)
+    cache = _FakeCache(
+        CacheHit(question="earlier q", answer="earlier answer", tool_trace=[])
+    )
+    agent = _FakeAgent([])
+
+    events = [
+        e
+        async for e in stream_turn_events(
+            agent, "current q", "thread-1", answer_cache=cache, cache_scope="scope-1"
+        )
+    ]
+
+    assert [e["type"] for e in events] == ["cache", "done"]
+    assert events[0] == {"type": "cache", "mode": "bootstrap"}
+    assert len(agent.calls) == 1  # the agent still runs, tools re-execute
+    content = agent.calls[0][0]["messages"][0].content
+    assert "Bootstrap reference" in content
+    assert "earlier q" in content
+    assert "earlier answer" in content
+    assert "RE-EXECUTE" in content
+    payload = json.loads(
+        next(r for r in caplog.records if r.name == METRICS_LOGGER).getMessage()
+    )
+    assert payload["cache_mode"] == "bootstrap"
+    assert payload["outcome"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_cache_hit_stores_bootstrap_turn() -> None:
+    cache = _FakeCache(
+        CacheHit(question="earlier q", answer="earlier answer", tool_trace=[])
+    )
+    agent = _FakeAgent(
+        [{"event": "on_chat_model_stream", "data": {"chunk": _Chunk("fresh")}}],
+        state={"messages": [AIMessage(content="fresh")]},
+    )
+
+    async for _ in stream_turn_events(
+        agent, "current q", "thread-1", answer_cache=cache, cache_scope="scope-1"
+    ):
+        pass
+
+    # The fresh answer is stored (not the cached one), with no tool calls.
+    assert cache.stores == [("scope-1", "current q", "fresh", [])]
+
+
+@pytest.mark.asyncio
+async def test_cache_store_called_with_accumulated_tool_trace() -> None:
+    cache = _FakeCache()
+    agent = _FakeAgent(
+        [
+            {"event": "on_chat_model_stream", "data": {"chunk": _Chunk("final answer")}},
+            {
+                "event": "on_tool_start",
+                "name": "run_sql",
+                "run_id": "tool-1",
+                "data": {"input": {"sql": "SELECT 1"}},
+            },
+            {
+                "event": "on_tool_end",
+                "name": "run_sql",
+                "run_id": "tool-1",
+                "data": {"output": type("Out", (), {"content": "42"})},
+            },
+        ],
+        state={"messages": [AIMessage(content="final answer")]},
+    )
+
+    async for _ in stream_turn_events(
+        agent, "question", "thread-1", answer_cache=cache, cache_scope="scope-1"
+    ):
+        pass
+
+    assert cache.stores == [
+        (
+            "scope-1",
+            "question",
+            "final answer",
+            [{"name": "run_sql", "args": {"sql": "SELECT 1"}, "result": "42"}],
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cache_disabled_skips_lookup_and_store() -> None:
+    cache = _FakeCache(CacheHit(question="hi", answer="cached", tool_trace=[]))
+    agent = _FakeAgent([])
+
+    events = [
+        e
+        async for e in stream_turn_events(
+            agent,
+            "hi",
+            "thread-1",
+            answer_cache=cache,
+            cache_scope="scope-1",
+            use_cache=False,
+        )
+    ]
+
+    assert [e["type"] for e in events] == ["done"]
+    assert cache.lookups == []
+    assert cache.stores == []
+    assert agent.calls[0][0]["messages"][0].content == "hi"
+
+
+@pytest.mark.asyncio
+async def test_cache_disabled_when_instance_missing_despite_use_cache() -> None:
+    """use_cache=True cannot enable a cache when no AnswerCache was built."""
+    agent = _FakeAgent([])
+
+    events = [
+        e
+        async for e in stream_turn_events(
+            agent, "hi", "thread-1", answer_cache=None, cache_scope="scope-1"
+        )
+    ]
+
+    assert [e["type"] for e in events] == ["done"]
+    assert agent.calls[0][0]["messages"][0].content == "hi"
+
+
+@pytest.mark.asyncio
+async def test_cache_store_after_ok_turn() -> None:
+    cache = _FakeCache()
+    agent = _FakeAgent(
+        [
+            {
+                "event": "on_chat_model_stream",
+                "data": {"chunk": _Chunk("final answer")},
+            },
+        ],
+        state={"messages": [AIMessage(content="final answer")]},
+    )
+
+    events = [
+        e
+        async for e in stream_turn_events(
+            agent, "question", "thread-1", answer_cache=cache, cache_scope="scope-1"
+        )
+    ]
+
+    assert events[-1]["type"] == "done"
+    assert cache.stores == [("scope-1", "question", "final answer", [])]
+
+
+@pytest.mark.asyncio
+async def test_cache_store_not_called_after_error() -> None:
+    cache = _FakeCache()
+    agent = _CallbackAgent(error=RuntimeError("provider down"))
+
+    with pytest.raises(RuntimeError, match="provider down"):
+        async for _ in stream_turn_events(
+            agent, "question", "thread-1", answer_cache=cache, cache_scope="scope-1"
+        ):
+            pass
+
+    assert cache.stores == []

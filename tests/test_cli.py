@@ -597,6 +597,52 @@ def test_run_forwards_model_and_memory_root_to_run_once(isolate_cwd, monkeypatch
     assert captured["run_once"]["memory_root"] == isolate_cwd.resolve()
 
 
+def test_run_no_cache_forwards_use_cache_false(isolate_cwd, monkeypatch) -> None:
+    monkeypatch.setenv("HARNESS_MODEL", "claude-3")
+    captured: dict[str, Any] = {}
+
+    async def fake_build_agent(
+        config: Config, cwd: Path, checkpointer: Any, **kwargs: Any
+    ) -> Any:
+        return _FakeAgent()
+
+    async def fake_run_once(agent: Any, prompt: str, thread_id: str, **kwargs: Any) -> None:
+        captured["run_once"] = kwargs
+
+    monkeypatch.setattr("langchain_harness.cli.build_agent", fake_build_agent)
+    monkeypatch.setattr("langchain_harness.cli.run_once", fake_run_once)
+    monkeypatch.setattr("sys.argv", ["harness", "do thing", "--no-cache"])
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+
+    assert exc_info.value.code == 0
+    assert captured["run_once"]["use_cache"] is False
+
+
+def test_repl_no_cache_forwards_use_cache_false(isolate_cwd, monkeypatch) -> None:
+    monkeypatch.setenv("HARNESS_MODEL", "claude-3")
+    captured: dict[str, Any] = {}
+
+    async def fake_build_agent(
+        config: Config, cwd: Path, checkpointer: Any, **kwargs: Any
+    ) -> Any:
+        return _FakeAgent()
+
+    async def fake_repl(agent: Any, thread_id: str, **kwargs: Any) -> None:
+        captured.update(kwargs)
+
+    monkeypatch.setattr("langchain_harness.cli.build_agent", fake_build_agent)
+    monkeypatch.setattr("langchain_harness.cli.repl", fake_repl)
+    monkeypatch.setattr("sys.argv", ["harness", "--no-cache"])
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+
+    assert exc_info.value.code == 0
+    assert captured["use_cache"] is False
+
+
 def test_repl_receives_model_and_memory_root(isolate_cwd, monkeypatch) -> None:
     monkeypatch.setenv("HARNESS_MODEL", "claude-3")
     captured: dict[str, Any] = {}

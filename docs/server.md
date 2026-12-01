@@ -24,7 +24,7 @@ Session endpoints require a credential matching one of the configured auth modes
 - `POST /v1/sessions` — create a new session.
 - `GET /v1/sessions` — list the authenticated user's sessions only.
 - `GET /v1/sessions/{id}/history` — message history for a session.
-- `POST /v1/sessions/{id}/messages` — send a message, stream the response via SSE.
+- `POST /v1/sessions/{id}/messages` — send a message, stream the response via SSE. Request body: `{"content": "..."}`, plus optional `"use_cache": false` to skip the answer-cache lookup/store for this request.
 - `POST /v1/sessions/{id}/compact` — stream the compact flow via SSE.
 - `POST /v1/sessions/{id}/summarize` — summarize the session and queue it for memory review.
 - `DELETE /v1/sessions/{id}` — delete a session.

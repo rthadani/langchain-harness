@@ -8,7 +8,7 @@ Every turn — REPL, one-shot, `POST /messages`, `/compact` — logs exactly one
 {"run_id":"5f1c...","thread_id":"a3b9...","user_id":"alice","model_calls":3,"input_tokens":812,"output_tokens":145,"overhead_calls":0,"overhead_tokens":0,"model_ms":4210.7,"ttft_ms":640.2,"total_ms":5310.4,"tools":[{"name":"search","ms":120.5,"error":null}],"outcome":"ok","error":null,"tool_calls":1,"tool_errors":0}
 ```
 
-`ttft_ms` is time to first token, `overhead_*` counts compaction-middleware model calls separately from the answer's, and `tools` carries per-call latency plus any error. `outcome` is one of `ok`, `error`, `cancelled` (turn interrupted), or `client_disconnect` (SSE consumer went away).
+`ttft_ms` is time to first token, `overhead_*` counts compaction-middleware model calls separately from the answer's, and `tools` carries per-call latency plus any error. `outcome` is one of `ok`, `error`, `cancelled` (turn interrupted), or `client_disconnect` (SSE consumer went away). Turns record `cache_mode` (`bootstrap`|null) in the per-turn JSONL line.
 
 The `done` event (and its SSE frame) carries `run_id` — the root trace id for the turn — so user feedback or a judge score can be joined back to the metrics line later.
 

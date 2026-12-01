@@ -60,6 +60,7 @@ class TurnMetrics:
     tools: list[ToolStat] = field(default_factory=list)
     outcome: str = "ok"  # ok | error | cancelled | client_disconnect
     error: str | None = None
+    cache_mode: str | None = None  # bootstrap | None
 
     def to_json(self) -> str:
         d = asdict(self)
@@ -168,6 +169,7 @@ def _read_jsonl_tail(
                     ],
                     outcome=str(data.get("outcome") or "ok"),
                     error=data.get("error"),
+                    cache_mode=data.get("cache_mode"),
                 )
             )
         except (KeyError, TypeError, ValueError):

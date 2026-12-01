@@ -24,6 +24,9 @@ async def stream_sse_response(
     *,
     user_id: str | None = None,
     context: dict[str, Any] | None = None,
+    answer_cache: Any | None = None,
+    cache_scope: str | None = None,
+    use_cache: bool = True,
 ) -> AsyncIterator[str]:
     """Stream agent events as SSE, cancelling on client disconnect.
 
@@ -41,10 +44,15 @@ async def stream_sse_response(
                 user_id=user_id,
                 cancel_outcome="client_disconnect",
                 context=context,
+                answer_cache=answer_cache,
+                cache_scope=cache_scope,
+                use_cache=use_cache,
             ):
                 etype = event["type"]
                 if etype == "token":
                     await queue.put(_sse_event("token", {"text": event["text"]}))
+                elif etype == "cache":
+                    await queue.put(_sse_event("cache", {"mode": event["mode"]}))
                 elif etype == "tool_start":
                     await queue.put(_sse_event("tool_start", {
                         "name": event["name"],

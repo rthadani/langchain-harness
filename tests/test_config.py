@@ -2,7 +2,13 @@ from pathlib import Path
 
 import pytest
 
-from langchain_harness.config import CompactionConfig, Config, EvalConfig, resolve_config
+from langchain_harness.config import (
+    CacheConfig,
+    CompactionConfig,
+    Config,
+    EvalConfig,
+    resolve_config,
+)
 
 
 def _clear_keys(monkeypatch) -> None:
@@ -14,6 +20,10 @@ def _clear_keys(monkeypatch) -> None:
         "HARNESS_EVAL_MODEL",
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
+        "HARNESS_RESPONSE_CACHE",
+        "HARNESS_RESPONSE_CACHE_TTL_SECONDS",
+        "HARNESS_RESPONSE_CACHE_THRESHOLD",
+        "HARNESS_EMBEDDINGS_MODEL",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -204,3 +214,60 @@ def test_eval_model_rejects_malformed_spec(
         resolve_config(tmp_path)
 
     assert "model must be 'model' or 'provider:model'" in capsys.readouterr().err
+
+
+def test_cache_defaults(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+
+    config = resolve_config(tmp_path)
+
+    assert config.cache == CacheConfig()
+
+
+def test_cache_from_toml(tmp_path: Path, monkeypatch) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    (tmp_path / "harness.toml").write_text(
+        "[cache]\n"
+        "response_cache = false\n"
+        "response_cache_ttl_seconds = 120\n"
+        "response_cache_threshold = 0.8\n"
+        "embeddings_model = 'text-embedding-3-small'\n",
+        encoding="utf-8",
+    )
+
+    config = resolve_config(tmp_path)
+
+    assert config.cache == CacheConfig(
+        response_cache=False,
+        response_cache_ttl_seconds=120,
+        response_cache_threshold=0.8,
+        embeddings_model="text-embedding-3-small",
+    )
+
+
+def test_cache_env_overrides_toml_and_clamps_threshold(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_MODEL", "gpt-4")
+    monkeypatch.setenv("HARNESS_RESPONSE_CACHE", "false")
+    monkeypatch.setenv("HARNESS_RESPONSE_CACHE_TTL_SECONDS", "60")
+    monkeypatch.setenv("HARNESS_RESPONSE_CACHE_THRESHOLD", "1.5")
+    monkeypatch.setenv("HARNESS_EMBEDDINGS_MODEL", "env-embedder")
+    (tmp_path / "harness.toml").write_text(
+        "[cache]\n"
+        "response_cache = true\n"
+        "response_cache_ttl_seconds = 120\n"
+        "response_cache_threshold = 0.8\n"
+        "embeddings_model = 'toml-embedder'\n",
+        encoding="utf-8",
+    )
+
+    config = resolve_config(tmp_path)
+
+    assert config.cache.response_cache is False
+    assert config.cache.response_cache_ttl_seconds == 60
+    assert config.cache.response_cache_threshold == 1.0  # clamped to [0, 1]
+    assert config.cache.embeddings_model == "env-embedder"

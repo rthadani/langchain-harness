@@ -16,6 +16,7 @@ from uuid import uuid4
 from langchain_core.messages import HumanMessage
 
 from langchain_harness import prompts as _prompts
+from langchain_harness.caching import _MAX_TOOL_TRACE_ENTRIES, bootstrap_prompt
 from langchain_harness.context_middleware import HARNESS_REQUEST_CONTEXT_KEY
 from langchain_harness.tracing import TurnMetricsHandler, app_version, record_metrics
 
@@ -35,10 +36,15 @@ async def stream_turn_events(
     cancel_outcome: str = "cancelled",
     metrics_path: Path | None = None,
     context: dict[str, Any] | None = None,
+    answer_cache: Any | None = None,
+    cache_scope: str | None = None,
+    use_cache: bool = True,
 ) -> AsyncIterator[dict[str, Any]]:
     """Stream normalized events from a single agent turn.
 
     Yields dicts with ``type`` in:
+    - ``cache`` — ``{"type": "cache", "mode": "bootstrap"}`` when an earlier
+      turn is injected as a bootstrap reference
     - ``token`` — ``{"type": "token", "text": "..."}`` for text deltas
     - ``tool_start`` — ``{"type": "tool_start", "name": "...", "input": {...}}``
     - ``tool_end`` — ``{"type": "tool_end", "name": "...", "output": "..."}``
@@ -51,6 +57,10 @@ async def stream_turn_events(
 
     When *metrics_path* is set, the turn is also appended to that JSONL sink, so
     a later process (``harness eval``) can read the metrics of this turn.
+
+    When *answer_cache* and *cache_scope* are set and *use_cache* is true, a
+    hit (exact or near match) injects the earlier turn's full work into the
+    prompt as a bootstrap reference; the agent still runs and re-executes tools.
     """
     run_id = uuid4()
     handler = TurnMetricsHandler(run_id, thread_id, user_id)
@@ -70,10 +80,25 @@ async def stream_turn_events(
             "app_version": app_version(),
         },
     }
-    messages = {"messages": [HumanMessage(content=prompt)]}
 
     outcome = "ok"
+    cache_enabled = bool(use_cache and answer_cache is not None and cache_scope)
     try:
+        hit = None
+        if cache_enabled:
+            hit = await answer_cache.lookup(cache_scope, prompt)
+
+        effective_prompt = prompt
+        if hit is not None:
+            handler.metrics.cache_mode = "bootstrap"
+            effective_prompt = bootstrap_prompt(prompt, hit)
+            yield {"type": "cache", "mode": "bootstrap"}
+
+        messages = {"messages": [HumanMessage(content=effective_prompt)]}
+        token_texts: list[str] = []
+        tool_trace: list[dict[str, Any]] = []
+        pending_tool_args: dict[Any, Any] = {}
+
         # Note: langchain pops ``run_id`` out of this dict, so never reuse it.
         async for event in agent.astream_events(
             messages,
@@ -91,28 +116,45 @@ async def stream_turn_events(
                     if isinstance(content, list):
                         for block in content:
                             if isinstance(block, dict) and block.get("type") == "text":
-                                yield {"type": "token", "text": block.get("text", "")}
+                                text = block.get("text", "")
+                                token_texts.append(text)
+                                yield {"type": "token", "text": text}
                     else:
+                        token_texts.append(content)
                         yield {"type": "token", "text": content}
             elif kind == "on_tool_start":
                 data = event.get("data", {})
                 input_data = data.get("input") if isinstance(data, dict) else None
+                name = event.get("name", "unknown")
+                if cache_enabled:
+                    pending_tool_args[event.get("run_id") or name] = input_data
                 yield {
                     "type": "tool_start",
-                    "name": event.get("name", "unknown"),
+                    "name": name,
                     "input": input_data,
                 }
             elif kind == "on_tool_end":
                 data = event.get("data", {})
                 output = data.get("output") if isinstance(data, dict) else None
                 text = _extract_tool_output_text(output)
+                name = event.get("name", "unknown")
+                if cache_enabled:
+                    args = pending_tool_args.pop(event.get("run_id") or name, None)
+                    if len(tool_trace) < _MAX_TOOL_TRACE_ENTRIES:
+                        tool_trace.append({"name": name, "args": args, "result": text})
                 yield {
                     "type": "tool_end",
-                    "name": event.get("name", "unknown"),
+                    "name": name,
                     "output": text,
                 }
 
         yield {"type": "done", "run_id": str(run_id)}
+
+        if cache_enabled:
+            final = await _read_final_answer(agent, config)
+            if not final:
+                final = "".join(token_texts)
+            await answer_cache.store(cache_scope, prompt, final, tool_trace=tool_trace)
     except asyncio.CancelledError:
         outcome = cancel_outcome
         raise
@@ -141,3 +183,29 @@ def _extract_tool_output_text(output: Any) -> str | None:
     if isinstance(content, list):
         return "\n".join(str(block) for block in content)
     return str(content)
+
+
+async def _read_final_answer(agent: Any, config: dict[str, Any]) -> str | None:
+    """Return the last AI message text from agent state, if present. Never raises."""
+    try:
+        state = await agent.aget_state(config)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not read final answer state: %s", exc)
+        return None
+    values = getattr(state, "values", None) or {}
+    messages = values.get("messages", []) if isinstance(values, dict) else []
+    for message in reversed(messages):
+        if getattr(message, "type", None) != "ai":
+            continue
+        content = getattr(message, "content", "")
+        if isinstance(content, list):
+            parts = []
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    parts.append(block.get("text", ""))
+                elif isinstance(block, str):
+                    parts.append(block)
+            content = "\n".join(parts)
+        if content:
+            return str(content)
+    return None

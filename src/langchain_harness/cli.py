@@ -18,6 +18,7 @@ from rich.markup import escape
 
 from langchain_harness import dream, memory
 from langchain_harness.agent_builder import _build_backend, build_agent, build_eval_model, build_model
+from langchain_harness.caching import answer_cache_from_config
 from langchain_harness.config import resolve_config
 from langchain_harness.discovery import discover_memory
 from langchain_harness.memory import eval_session
@@ -83,8 +84,14 @@ def run(
         "--workspace",
         help="Working folder to run in; discovery, harness.toml, sessions, and the agent backend follow it. A relative path resolves against the current directory; ~ expands.",
     ),
+    no_cache: bool = typer.Option(
+        False,
+        "--no-cache",
+        help="Skip answer-cache lookup and store for this run (per-request override).",
+    ),
 ) -> None:
     """Run a prompt or start an interactive REPL."""
+    use_cache = not no_cache
     _setup_logging()
 
     root = _resolve_root(workspace)
@@ -103,53 +110,70 @@ def run(
     db = _db_path(root)
 
     async def _run() -> None:
-        async with connect(db) as db_conn:
-            if continue_:
-                latest = await get_latest(db_conn)
-                if latest is None:
-                    print("Error: no sessions to continue.", file=sys.stderr)
-                    raise typer.Exit(1)
-                thread_id = latest["thread_id"]
-            elif resume is not None:
-                try:
-                    thread_id = await resolve_prefix(db_conn, resume)
-                except ValueError as exc:
-                    print(f"Error: {exc}", file=sys.stderr)
-                    raise typer.Exit(1)
-            else:
-                thread_id = uuid4().hex
-
-            async with AsyncSqliteSaver.from_conn_string(str(db)) as checkpointer:
-                await checkpointer.setup()
-                model = build_model(config)
-                judge_model = build_eval_model(config)
-                metrics_path = default_metrics_path(root)
-                agent = await build_agent(
-                    config, root, checkpointer=checkpointer, model=model
-                )
-                user_prompt = prompt_arg if prompt is None else prompt
-                if user_prompt is not None:
-                    await run_once(
-                        agent,
-                        user_prompt,
-                        thread_id,
-                        db_conn=db_conn,
-                        model=model,
-                        memory_root=root,
-                        prompts=config.prompts,
-                        metrics_path=metrics_path,
-                    )
+        answer_cache = answer_cache_from_config(
+            config.cache,
+            root / ".harness" / "answer_cache.db",
+            base_url=config.base_url,
+            api_key=config.api_key,
+            provider=config.provider,
+        )
+        try:
+            async with connect(db) as db_conn:
+                if continue_:
+                    latest = await get_latest(db_conn)
+                    if latest is None:
+                        print("Error: no sessions to continue.", file=sys.stderr)
+                        raise typer.Exit(1)
+                    thread_id = latest["thread_id"]
+                elif resume is not None:
+                    try:
+                        thread_id = await resolve_prefix(db_conn, resume)
+                    except ValueError as exc:
+                        print(f"Error: {exc}", file=sys.stderr)
+                        raise typer.Exit(1)
                 else:
-                    await repl(
-                        agent,
-                        thread_id,
-                        db_conn=db_conn,
-                        model=model,
-                        memory_root=root,
-                        prompts=config.prompts,
-                        judge_model=judge_model,
-                        metrics_path=metrics_path,
+                    thread_id = uuid4().hex
+
+                async with AsyncSqliteSaver.from_conn_string(str(db)) as checkpointer:
+                    await checkpointer.setup()
+                    model = build_model(config)
+                    judge_model = build_eval_model(config)
+                    metrics_path = default_metrics_path(root)
+                    agent = await build_agent(
+                        config, root, checkpointer=checkpointer, model=model
                     )
+                    user_prompt = prompt_arg if prompt is None else prompt
+                    if user_prompt is not None:
+                        await run_once(
+                            agent,
+                            user_prompt,
+                            thread_id,
+                            db_conn=db_conn,
+                            model=model,
+                            memory_root=root,
+                            prompts=config.prompts,
+                            metrics_path=metrics_path,
+                            answer_cache=answer_cache,
+                            cache_scope=str(root),
+                            use_cache=use_cache,
+                        )
+                    else:
+                        await repl(
+                            agent,
+                            thread_id,
+                            db_conn=db_conn,
+                            model=model,
+                            memory_root=root,
+                            prompts=config.prompts,
+                            judge_model=judge_model,
+                            metrics_path=metrics_path,
+                            answer_cache=answer_cache,
+                            cache_scope=str(root),
+                            use_cache=use_cache,
+                        )
+        finally:
+            if answer_cache is not None:
+                await answer_cache.close()
 
     asyncio.run(_run())
 

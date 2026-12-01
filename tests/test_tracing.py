@@ -290,6 +290,16 @@ def test_recent_metrics_reads_jsonl_when_memory_empty(tmp_path: Path) -> None:
     ]
 
 
+def test_read_jsonl_tail_roundtrips_cache_mode(tmp_path: Path) -> None:
+    path = tmp_path / "turns.jsonl"
+    _logged_metrics(_turn("run-1", "thread-1", cache_mode="bootstrap"), path)
+    _logged_metrics(_turn("run-2", "thread-1"), path)
+
+    turns = recent_turn_metrics("thread-1", path=path)
+
+    assert [m.cache_mode for m in turns] == ["bootstrap", None]
+
+
 def test_recent_metrics_ignores_malformed_jsonl_lines(tmp_path: Path) -> None:
     path = tmp_path / "turns.jsonl"
     path.write_text(

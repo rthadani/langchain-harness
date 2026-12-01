@@ -62,6 +62,23 @@ class _FakeAgentCache:
         pass
 
 
+class _FakeAnswerCache:
+    """Records answer-cache lookups/stores without touching SQLite."""
+
+    def __init__(self) -> None:
+        self.lookups: list[tuple[str, str]] = []
+        self.stores: list[tuple[str, str, str, Any]] = []
+
+    async def lookup(self, scope: str, question: str) -> Any:
+        self.lookups.append((scope, question))
+        return None
+
+    async def store(
+        self, scope: str, question: str, answer: str, *, tool_trace: Any = None
+    ) -> None:
+        self.stores.append((scope, question, answer, tool_trace))
+
+
 class _FakeSummarizingModel:
     """Fake shared model used by the summarize endpoint."""
 
@@ -377,6 +394,92 @@ async def test_sse_streaming_shows_tokens_and_done(test_env) -> None:
     assert "world!" in body
     assert "event: done" in body
     assert '"run_id"' in body
+
+
+@pytest.mark.asyncio
+async def test_send_message_use_cache_false_skips_lookup_and_store(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    config = Config(provider="anthropic", model="test-model")
+    app = create_app(tmp_path, config)
+
+    fake_agent = _FakeAgent(events=[
+        {"event": "on_chat_model_stream", "data": {"chunk": _Chunk("Hello")}},
+    ])
+    agent_cache = _FakeAgentCache(fake_agent)
+    answer_cache = _FakeAnswerCache()
+
+    async def _get_answer_cache(user_id: str) -> _FakeAnswerCache:
+        return answer_cache
+
+    async with app.router.lifespan_context(app):
+        app.state.get_agent = agent_cache.get_agent
+        app.state.agent_cache = agent_cache
+        app.state.get_answer_cache = _get_answer_cache
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post(
+                "/v1/sessions",
+                json={"title": "cache off"},
+                headers={"X-User-Id": "alice"},
+            )
+            session_id = resp.json()["session_id"]
+
+            resp = await client.post(
+                f"/v1/sessions/{session_id}/messages",
+                json={"content": "hello", "use_cache": False},
+                headers={"X-User-Id": "alice"},
+            )
+
+    assert resp.status_code == 200
+    assert answer_cache.lookups == []
+    assert answer_cache.stores == []
+
+
+@pytest.mark.asyncio
+async def test_send_message_without_use_cache_follows_config(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    config = Config(provider="anthropic", model="test-model")
+    app = create_app(tmp_path, config)
+
+    fake_agent = _FakeAgent(events=[
+        {"event": "on_chat_model_stream", "data": {"chunk": _Chunk("Hello")}},
+    ])
+    agent_cache = _FakeAgentCache(fake_agent)
+    answer_cache = _FakeAnswerCache()
+
+    async def _get_answer_cache(user_id: str) -> _FakeAnswerCache:
+        return answer_cache
+
+    async with app.router.lifespan_context(app):
+        app.state.get_agent = agent_cache.get_agent
+        app.state.agent_cache = agent_cache
+        app.state.get_answer_cache = _get_answer_cache
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post(
+                "/v1/sessions",
+                json={"title": "cache default"},
+                headers={"X-User-Id": "alice"},
+            )
+            session_id = resp.json()["session_id"]
+
+            resp = await client.post(
+                f"/v1/sessions/{session_id}/messages",
+                json={"content": "hello"},
+                headers={"X-User-Id": "alice"},
+            )
+
+    assert resp.status_code == 200
+    assert answer_cache.lookups == [("alice", "hello")]
+    assert answer_cache.stores == [("alice", "hello", "Hello", [])]
 
 
 @pytest.mark.asyncio

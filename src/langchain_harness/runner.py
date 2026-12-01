@@ -39,14 +39,25 @@ async def _stream_turn(
     *,
     tool_end_callback: Callable[[dict[str, Any]], None] | None = None,
     metrics_path: Path | None = None,
+    answer_cache: Any | None = None,
+    cache_scope: str | None = None,
+    use_cache: bool = True,
 ) -> None:
     """Stream a single turn from *agent* to the console."""
     async for event in stream_turn_events(
-        agent, prompt, thread_id, metrics_path=metrics_path
+        agent,
+        prompt,
+        thread_id,
+        metrics_path=metrics_path,
+        answer_cache=answer_cache,
+        cache_scope=cache_scope,
+        use_cache=use_cache,
     ):
         etype = event["type"]
         if etype == "token":
             console.print(Text(event["text"]), end="")
+        elif etype == "cache":
+            console.print("[dim][cached: bootstrap — reusing prior work][/dim]")
         elif etype == "tool_start":
             _render_tool_call(console, event["name"], event.get("input"))
         elif etype == "tool_end" and tool_end_callback is not None:
@@ -77,6 +88,9 @@ async def run_once(
     memory_root: Path | None = None,
     prompts: PromptsConfig | None = None,
     metrics_path: Path | None = None,
+    answer_cache: Any | None = None,
+    cache_scope: str | None = None,
+    use_cache: bool = True,
 ) -> None:
     """Run a single user prompt and stream the result.
 
@@ -89,7 +103,14 @@ async def run_once(
     try:
         try:
             await _stream_turn(
-                agent, prompt, thread_id, console, metrics_path=metrics_path
+                agent,
+                prompt,
+                thread_id,
+                console,
+                metrics_path=metrics_path,
+                answer_cache=answer_cache,
+                cache_scope=cache_scope,
+                use_cache=use_cache,
             )
         except (KeyboardInterrupt, asyncio.CancelledError):
             console.print("\n[dim]Turn interrupted.[/dim]")
@@ -165,6 +186,7 @@ async def _compact_command(
             thread_id,
             console,
             tool_end_callback=_on_tool_end,
+            use_cache=False,
         )
     except (KeyboardInterrupt, asyncio.CancelledError):
         console.print("\n[dim]Turn interrupted.[/dim]")
@@ -272,6 +294,9 @@ async def repl(
     prompts: PromptsConfig | None = None,
     judge_model: Any | None = None,
     metrics_path: Path | None = None,
+    answer_cache: Any | None = None,
+    cache_scope: str | None = None,
+    use_cache: bool = True,
 ) -> None:
     """Run an interactive multi-turn REPL."""
     if console is None:
@@ -342,7 +367,14 @@ async def repl(
 
         try:
             await _stream_turn(
-                agent, prompt, thread_id, console, metrics_path=metrics_path
+                agent,
+                prompt,
+                thread_id,
+                console,
+                metrics_path=metrics_path,
+                answer_cache=answer_cache,
+                cache_scope=cache_scope,
+                use_cache=use_cache,
             )
             await _upsert_session(db_conn, thread_id, title=prompt)
         except (KeyboardInterrupt, asyncio.CancelledError):

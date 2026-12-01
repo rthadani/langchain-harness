@@ -12,6 +12,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from langchain_harness.agent_builder import _build_backend, build_agent, build_model
+from langchain_harness.caching import AnswerCache, answer_cache_from_config
 from langchain_harness.config import Config
 from langchain_harness.context_middleware import ContextInjectionMiddleware
 from langchain_harness.discovery import discover_agents
@@ -27,6 +28,7 @@ from langchain_harness.store import Store, make_store
 from langchain_harness.tool_gate import build_tool_gate
 from langchain_harness.workspaces import (
     provision_user_workspace,
+    user_dir,
     workspace_memory_sources,
     workspace_skill_sources,
 )
@@ -56,6 +58,7 @@ class UserAgentCache:
         self._cache: dict[str, Any] = {}  # user_id → agent
         self._stacks: dict[str, AsyncExitStack] = {}  # user_id → checkpointer scope
         self._retired_stacks: list[AsyncExitStack] = []
+        self._answer_caches: dict[str, AnswerCache] = {}  # user_id → answer cache
         self._locks: dict[str, asyncio.Lock] = {}
         self._global_lock = asyncio.Lock()
         self.shared_model: Any = None
@@ -95,6 +98,33 @@ class UserAgentCache:
             agent = await self._build_user_agent(user_id)
             self._cache[user_id] = agent
             return agent
+
+    async def get_answer_cache(self, user_id: str) -> AnswerCache | None:
+        """Get or build the per-user answer cache, or ``None`` when disabled.
+
+        Reuses the same per-user lock as ``get_agent`` so the two caches cannot
+        race while a user's resources are being provisioned.
+        """
+        if not self.config.cache.response_cache:
+            return None
+        async with self._global_lock:
+            if user_id not in self._locks:
+                self._locks[user_id] = asyncio.Lock()
+
+        async with self._locks[user_id]:
+            if user_id in self._answer_caches:
+                return self._answer_caches[user_id]
+            cache = answer_cache_from_config(
+                self.config.cache,
+                user_dir(self.cwd, user_id) / "answer_cache.db",
+                base_url=self.config.base_url,
+                api_key=self.config.api_key,
+                provider=self.config.provider,
+            )
+            if cache is None:
+                return None
+            self._answer_caches[user_id] = cache
+            return cache
 
     async def invalidate(self, user_id: str) -> None:
         """Drop a user's cached agent so the next ``get_agent`` rebuilds it.
@@ -226,6 +256,13 @@ class UserAgentCache:
         self._stacks.clear()
         self._cache.clear()
 
+        for user_id, cache in list(self._answer_caches.items()):
+            try:
+                await cache.close()
+            except Exception as exc:
+                logger.warning("Error closing answer cache for user %s: %s", user_id, exc)
+        self._answer_caches.clear()
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -256,6 +293,7 @@ async def lifespan(app: FastAPI):
     await cache.initialize_shared()
     app.state.agent_cache = cache
     app.state.get_agent = cache.get_agent
+    app.state.get_answer_cache = cache.get_answer_cache
 
     try:
         yield

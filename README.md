@@ -53,6 +53,7 @@ The detailed deployment walkthrough stays in [`deploy/README.md`](deploy/README.
 - Every turn goes through `events.stream_turn_events`, which is where metrics, SSE, and the `run_id` come from.
 - Server mode builds one agent per authenticated user, rooted at that user's workspace, and caches it until something changes what it loads.
 - Guardrails are injected host-side by middleware on every model call, so workspace content cannot edit or displace them.
+- Prompt caching and the answer cache both depend on stable inputs: keep dates, session ids, and per-request data out of prompt-authored files (see [Configuration](docs/configuration.md#caching-and-prompt-stability)).
 
 ## Requirements
 

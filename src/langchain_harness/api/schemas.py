@@ -27,6 +27,7 @@ class SessionListItem(BaseModel):
 
 class MessageCreate(BaseModel):
     content: str
+    use_cache: bool | None = None
 
 
 class HistoryMessage(BaseModel):

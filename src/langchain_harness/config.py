@@ -33,6 +33,21 @@ class PromptsConfig:
 
 
 @dataclass(frozen=True)
+class CacheConfig:
+    """Answer cache settings from the ``[cache]`` TOML section and env vars.
+
+    Cached answers are workspace-scoped and TTL-bounded. A hit injects the
+    earlier turn's work as a bootstrap reference, and the agent re-runs tools
+    against current data to derive a fresh answer.
+    """
+
+    response_cache: bool = True
+    response_cache_ttl_seconds: int = 3600
+    response_cache_threshold: float = 0.9
+    embeddings_model: str | None = None
+
+
+@dataclass(frozen=True)
 class EvalConfig:
     """Optional override for the model that judges a session.
 
@@ -169,6 +184,7 @@ class Config:
     server: ServerConfig = field(default_factory=ServerConfig)
     prompts: PromptsConfig = field(default_factory=PromptsConfig)
     eval: EvalConfig = field(default_factory=EvalConfig)
+    cache: CacheConfig = field(default_factory=CacheConfig)
 
 
 def _load_toml(path: Path) -> dict[str, Any]:
@@ -193,6 +209,23 @@ def _parse_int(value: Any) -> int | None:
     except (TypeError, ValueError):
         return None
     return parsed if parsed > 0 else None
+
+
+def _parse_bool(value: Any) -> bool | None:
+    """Parse a config value as a boolean, returning ``None`` on failure."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"1", "true", "yes", "on"}:
+            return True
+        if lowered in {"0", "false", "no", "off"}:
+            return False
+    return None
 
 
 def _resolve_prompt_value(value: Any, root: Path) -> str | None:
@@ -222,6 +255,48 @@ def _resolve_prompts(toml_data: dict[str, Any], root: Path) -> PromptsConfig:
         eval=_resolve_prompt_value(section.get("eval"), root),
         compact=_resolve_prompt_value(section.get("compact"), root),
         compact_nudge=_resolve_prompt_value(section.get("compact_nudge"), root),
+    )
+
+
+def _resolve_cache(toml_data: dict[str, Any]) -> CacheConfig:
+    """Build a ``CacheConfig`` from ``[cache]`` TOML and env vars."""
+    section = toml_data.get("cache", {})
+    if not isinstance(section, dict):
+        section = {}
+
+    defaults = CacheConfig()
+
+    response_cache = _parse_bool(os.environ.get("HARNESS_RESPONSE_CACHE"))
+    if response_cache is None:
+        response_cache = _parse_bool(section.get("response_cache"))
+    if response_cache is None:
+        response_cache = defaults.response_cache
+
+    ttl = (
+        _parse_int(os.environ.get("HARNESS_RESPONSE_CACHE_TTL_SECONDS"))
+        or _parse_int(section.get("response_cache_ttl_seconds"))
+        or defaults.response_cache_ttl_seconds
+    )
+
+    # 0.0 is a valid threshold, so this cannot use an ``or`` chain.
+    threshold = _parse_float(os.environ.get("HARNESS_RESPONSE_CACHE_THRESHOLD"))
+    if threshold is None:
+        threshold = _parse_float(section.get("response_cache_threshold"))
+    if threshold is None:
+        threshold = defaults.response_cache_threshold
+    threshold = min(max(threshold, 0.0), 1.0)
+
+    embeddings_model = (
+        os.environ.get("HARNESS_EMBEDDINGS_MODEL")
+        or section.get("embeddings_model")
+        or defaults.embeddings_model
+    )
+
+    return CacheConfig(
+        response_cache=response_cache,
+        response_cache_ttl_seconds=ttl,
+        response_cache_threshold=threshold,
+        embeddings_model=embeddings_model,
     )
 
 
@@ -763,6 +838,7 @@ def resolve_config(
     server = _resolve_server(toml)
     prompts = _resolve_prompts(toml, cwd)
     eval_config = _resolve_eval(toml)
+    cache = _resolve_cache(toml)
 
     return Config(
         provider=resolved_provider,
@@ -773,4 +849,5 @@ def resolve_config(
         server=server,
         prompts=prompts,
         eval=eval_config,
+        cache=cache,
     )
